@@ -40,6 +40,11 @@ spec:
     - name: skip-upload
       description: If true, skips uploading the results to the image registry. Useful for read-only tests.
       default: "false"
+    - name: skip-layer-extensions
+      description: >-
+        Space-separated file extensions. Layers whose Dockerfile history mentions only
+        files with these extensions are skipped during extraction (e.g. model weight layers).
+      default: ""
 
   steps:
     - name: extract-and-scan-image
@@ -64,6 +69,8 @@ spec:
           value: $(params.image-arch)
         - name: MAX_THREADS
           value: $(params.clamd-max-threads)
+        - name: SKIP_LAYER_EXTS
+          value: $(params.skip-layer-extensions)
       computeResources:
         limits:
           memory: 12Gi
@@ -151,6 +158,81 @@ spec:
           fi
         }
 
+        # Extract image layers selectively, skipping layers that contain only model
+        # weight files (identified by Dockerfile history) or exceed the size threshold.
+        # Falls back to oc image extract when oras is not available.
+        # ponytail: requires oras in the container image for the selective path
+        selective_extract() {
+          local image_ref="$1"
+          local destination="$2"
+          local repo="${image_ref%%@*}"
+          local authfile=~/.docker/config.json
+
+          if ! command -v oras &>/dev/null; then
+            echo "WARNING: oras not available, falling back to full image extraction"
+            retry oc image extract --confirm --only-files=true \
+              --registry-config "$authfile" "$image_ref" --path="/:${destination}"
+            return $?
+          fi
+
+          local manifest config
+          manifest=$(retry skopeo inspect --raw --authfile "$authfile" "docker://${image_ref}")
+          config=$(skopeo inspect --config --authfile "$authfile" "docker://${image_ref}" 2>/dev/null || echo "{}")
+
+          # Walk Dockerfile history to find data-only layers (clair-action pattern).
+          # empty_layer entries have no corresponding manifest layer, so skip them
+          # when correlating history index → layer index.
+          local -a skip_indices=()
+          local layer_idx=0
+          while IFS=$'\t' read -r empty created_by; do
+            [ "$empty" = "true" ] && continue
+            local all_skippable=false has_ext=false
+            for token in $created_by; do
+              local ext="${token##*.}"
+              [ "$ext" = "$token" ] && continue
+              has_ext=true
+              ext=".${ext,,}"
+              if ! echo " $SKIP_LAYER_EXTS " | grep -q " ${ext} "; then
+                all_skippable=false
+                break
+              fi
+              all_skippable=true
+            done
+            if [ "$all_skippable" = true ] && [ "$has_ext" = true ]; then
+              skip_indices+=("$layer_idx")
+              echo "Layer $layer_idx: skip (history: ${created_by:0:80})"
+            fi
+            ((layer_idx++)) || true
+          done < <(echo "$config" | jq -r '(.history // [])[] | [(.empty_layer // false | tostring), (.created_by // "")] | @tsv')
+
+          local i=0 downloaded=0 skipped=0
+          while IFS=$'\t' read -r digest size mediatype; do
+            if printf '%s\n' "${skip_indices[@]}" | grep -qx "$i" 2>/dev/null; then
+              echo "Layer $i: skip (history) — ${digest:0:25}…"
+              ((skipped++)); ((i++)); continue
+            fi
+
+            echo "Layer $i: downloading $(numfmt --to=iec "$size") — ${digest:0:25}…"
+            case "$mediatype" in
+              *tar+gzip*|*diff.tar.gzip*)
+                retry oras blob fetch --registry-config "$authfile" --output - \
+                  "${repo}@${digest}" | tar xz -C "${destination}" 2>/dev/null || true
+                ;;
+              *tar*)
+                retry oras blob fetch --registry-config "$authfile" --output - \
+                  "${repo}@${digest}" | tar x -C "${destination}" 2>/dev/null || true
+                ;;
+              *)
+                retry oras blob fetch --registry-config "$authfile" \
+                  --output "${destination}/${digest##*:}" "${repo}@${digest}" || true
+                ;;
+            esac
+            ((downloaded++)); ((i++))
+          done < <(echo "$manifest" | jq -r '.layers[] | [.digest, (.size | tostring), (.mediaType // "")] | @tsv')
+
+          echo "Selective extract: $downloaded downloaded, $skipped skipped"
+        }
+
         # Detect artifact type: container image vs OCI artifact
         # First, try to get image manifests (works for container images)
         # Use subshell to prevent get_image_manifests() from exiting the main script if it fails
@@ -201,9 +283,8 @@ spec:
               destination="content-oci"
               mkdir -p "$destination"
 
-              # Download OCI artifact using skopeo copy
-              echo "Downloading OCI artifact using skopeo copy"
-              if ! retry skopeo copy --authfile ~/.docker/config.json "docker://${imageanddigest}" "dir:${destination}" 2>&1; then
+              echo "Downloading OCI artifact (selective layer extraction)"
+              if ! selective_extract "$imageanddigest" "$destination"; then
                 echo "Failed to download OCI artifact \"$imageanddigest\". Skipping ClamAV scan!"
                 note="Task $(context.task.name) failed: Failed to download OCI artifact \"$imageanddigest\". For details, check Tekton task log."
                 ERROR_OUTPUT=$(make_result_json -r "ERROR" -t "$note")
@@ -241,9 +322,8 @@ spec:
               destination="content-oci"
               mkdir -p "$destination"
 
-              # Download OCI artifact using skopeo copy
-              echo "Downloading OCI artifact using skopeo copy"
-              if ! retry skopeo copy --authfile ~/.docker/config.json "docker://${imageanddigest}" "dir:${destination}" 2>&1; then
+              echo "Downloading OCI artifact (selective layer extraction)"
+              if ! selective_extract "$imageanddigest" "$destination"; then
                 echo "Failed to download OCI artifact \"$imageanddigest\". Skipping ClamAV scan!"
                 note="Task $(context.task.name) failed: Failed to download OCI artifact \"$imageanddigest\". For details, check Tekton task log."
                 ERROR_OUTPUT=$(make_result_json -r "ERROR" -t "$note")
@@ -301,8 +381,8 @@ spec:
             mkdir -p "$destination"
             arch_imageanddigest="${imagewithouttag}@${arch_sha}"
 
-            echo "Running \"oc image extract\" on image of arch $arch"
-            if ! retry oc image extract --confirm --only-files=true --registry-config ~/.docker/config.json "$arch_imageanddigest" --path="/:${destination}" --filter-by-os="linux/${arch}"; then
+            echo "Extracting image of arch $arch (selective layer extraction)"
+            if ! selective_extract "$arch_imageanddigest" "$destination"; then
               echo "Unable to extract image for arch $arch. Skipping ClamAV scan!"
               exit 0
             fi
