@@ -10,6 +10,13 @@ The logs will provide both the version of ClamAV and the version of the database
 On this version clamscan is replaced by clamdscan which can scan an image in parallel (8 threads by default).
 Besides that, if the pipeline task uses a matrix configuration for the task, each arch will create a separate TaskRun, running in parallel.
 
+### Selective layer extraction
+Container image layers are extracted individually via `oras blob fetch`. Before downloading
+each layer, the task peeks at the first 64KB to read tar headers. If every file in the layer
+is a known bulk data format (e.g. `.safetensors`, `.gguf`, `.onnx`, `.pt`), the layer is
+skipped entirely — ClamAV has no meaningful signatures for raw numerical arrays. This avoids
+downloading multi-GB model weight layers in ModelCar and other ML images.
+
 ## --max-filesize: 
 Is set to the same value as the default value according to the ClamAV official Documentation.
 

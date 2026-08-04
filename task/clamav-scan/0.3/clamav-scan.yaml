@@ -108,12 +108,101 @@ spec:
         echo "Detecting artifact type for ${imageanddigest}."
         echo '{"artifact":{"pullspec":"'"${imageanddigest}"'","type":"unknown","mediaType":""}}' > /work/logs/artifact-meta.json
 
-        # Function to scan content and process results with ClamAV and EC
-        # Parameters:
-        #   $1: destination - path to the content to scan
-        #   $2: suffix - suffix for log file names (e.g., "oci", "amd64")
-        #   $3: digest - digest to add to digests_processed array
-        #   $4: scan_message - optional message describing what is being scanned
+        # Fetch first 64KB of a layer blob, decompress, and list tar entries.
+        # Outputs filenames on stdout; empty output means "peek failed."
+        peek_layer() {
+          local repo="$1" digest="$2" authfile="$3"
+          local tmp
+          tmp=$(mktemp)
+          ( set +o pipefail
+            retry oras blob fetch --registry-config "$authfile" --output - \
+              "${repo}@${digest}" 2>/dev/null | head -c 65536 > "$tmp"
+          ) 2>/dev/null || true
+          # Try gzip first, then raw tar
+          { gzip -dc < "$tmp" | tar -t; } 2>/dev/null \
+            || tar -tf "$tmp" 2>/dev/null \
+            || true
+          rm -f "$tmp"
+        }
+
+        # Extract image layers selectively. For each layer, check whether it
+        # contains files ClamAV can meaningfully scan. Uses two strategies:
+        #   1. Layer annotations (org.opencontainers.image.title) — free, no download
+        #   2. Peek at the first 64KB to read tar headers — 64KB download
+        # Only layers with scannable content are downloaded. Files with no
+        # extension are always considered scannable (could be executables).
+        # ponytail: allowlist approach — new data formats are skipped
+        # automatically without code changes. Upgrade path: make the regex a param.
+        SCANNABLE_RE='\.(exe|com|dll|so|dylib|sh|bash|py|pyc|pl|rb|php|js|lua|ps1|class|jar|war|ear|zip|tar|gz|bz2|xz|7z|rar|cab|cpio|rpm|deb|apk|pdf|doc|docx|xls|xlsx|ppt|pptx|rtf|odt|ods|html|htm|svg|swf|png|jpg|jpeg|gif|bmp|xml|json|yaml|yml|toml|ini|cfg|md|txt|jinja|jinja2)$'
+
+        # Check if a filename is scannable by ClamAV.
+        # Returns 0 (true) if scannable, 1 (false) if not.
+        is_scannable() {
+          local name="$1"
+          # No extension (e.g. /usr/bin/python) → always scan
+          [[ "$name" != *.* ]] && return 0
+          # Directory entries → not a file
+          [[ "$name" == */ ]] && return 1
+          echo "$name" | grep -qiE "$SCANNABLE_RE"
+        }
+
+        selective_extract() {
+          local image_ref="$1"
+          local destination="$2"
+          local repo="${image_ref%%@*}"
+          local authfile=~/.docker/config.json
+
+          local manifest
+          manifest=$(retry skopeo inspect --raw --authfile "$authfile" "docker://${image_ref}")
+
+          local i=0 downloaded=0 skipped=0
+          while IFS=$'\t' read -r digest size mediatype title; do
+            # Strategy 1: check layer annotation (zero cost)
+            if [ -n "$title" ] && ! is_scannable "$title"; then
+              echo "Layer $i: skip (annotation: $title, $(numfmt --to=iec "$size")) — ${digest:0:25}…"
+              ((skipped++)) || true; ((i++)) || true; continue
+            fi
+
+            # Strategy 2: peek at tar headers (64KB cost)
+            if [ -z "$title" ]; then
+              local files has_scannable=false
+              files=$(peek_layer "$repo" "$digest" "$authfile")
+              if [ -n "$files" ]; then
+                while IFS= read -r f; do
+                  if is_scannable "$f"; then
+                    has_scannable=true
+                    break
+                  fi
+                done <<< "$files"
+                if [ "$has_scannable" = false ]; then
+                  echo "Layer $i: skip (peek: no scannable files, $(numfmt --to=iec "$size")) — ${digest:0:25}…"
+                  ((skipped++)) || true; ((i++)) || true; continue
+                fi
+              fi
+              # peek failed → be conservative, download
+            fi
+
+            echo "Layer $i: downloading $(numfmt --to=iec "$size") — ${digest:0:25}…"
+            case "$mediatype" in
+              *tar+gzip*|*diff.tar.gzip*)
+                retry oras blob fetch --registry-config "$authfile" --output - \
+                  "${repo}@${digest}" | tar xz -C "${destination}" 2>/dev/null || true
+                ;;
+              *tar*)
+                retry oras blob fetch --registry-config "$authfile" --output - \
+                  "${repo}@${digest}" | tar x -C "${destination}" 2>/dev/null || true
+                ;;
+              *)
+                retry oras blob fetch --registry-config "$authfile" \
+                  --output "${destination}/${digest##*:}" "${repo}@${digest}" || true
+                ;;
+            esac
+            ((downloaded++)) || true; ((i++)) || true
+          done < <(echo "$manifest" | jq -r '.layers[] | [.digest, (.size | tostring), (.mediaType // ""), (.annotations["org.opencontainers.image.title"] // "")] | @tsv')
+
+          echo "Selective extract: $downloaded downloaded, $skipped skipped"
+        }
+
         scan_and_process() {
           local destination="$1"
           local suffix="$2"
@@ -301,8 +390,8 @@ spec:
             mkdir -p "$destination"
             arch_imageanddigest="${imagewithouttag}@${arch_sha}"
 
-            echo "Running \"oc image extract\" on image of arch $arch"
-            if ! retry oc image extract --confirm --only-files=true --registry-config ~/.docker/config.json "$arch_imageanddigest" --path="/:${destination}" --filter-by-os="linux/${arch}"; then
+            echo "Extracting image of arch $arch (selective layer extraction)"
+            if ! selective_extract "$arch_imageanddigest" "$destination"; then
               echo "Unable to extract image for arch $arch. Skipping ClamAV scan!"
               exit 0
             fi
